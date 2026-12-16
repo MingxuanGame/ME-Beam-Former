@@ -1,32 +1,47 @@
 package com.mebeamformer.energy;
 
-import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.neoforged.neoforge.capabilities.BlockCapability;
 import net.neoforged.neoforge.capabilities.Capabilities;
 import net.neoforged.neoforge.energy.IEnergyStorage;
 import org.jetbrains.annotations.Nullable;
 
+import java.lang.reflect.Method;
+
 public class EnergyStorageHelper {
-    
-    private static volatile boolean FLUX_INITIALIZED = false;
-    private static Object FLUX_CAPABILITY = null;
-    
-    private static void initFluxReflection() {
-        if (FLUX_INITIALIZED) return;
-        synchronized (EnergyStorageHelper.class) {
-            if (FLUX_INITIALIZED) return;
+    // 只缓存可选模组的接口信息。方块、朝向和可用的能量接口在运行时都可能变化。
+    @Nullable
+    private static final FluxApi FLUX = FluxApi.load();
+
+    private record FluxApi(BlockCapability<?, ?> capability, Method canExtract, Method canReceive,
+                           Method extract, Method receive, Method stored) {
+        @Nullable
+        static FluxApi load() {
             try {
-                Class<?> fluxCapClass = Class.forName("sonar.fluxnetworks.api.FluxCapabilities");
-                java.lang.reflect.Field blockCapField = fluxCapClass.getField("BLOCK");
-                FLUX_CAPABILITY = blockCapField.get(null);
-            } catch (Exception e) {
+                Class<?> caps = Class.forName("sonar.fluxnetworks.api.FluxCapabilities");
+                if (!(caps.getField("BLOCK").get(null) instanceof BlockCapability<?, ?> cap)) return null;
+
+                // 从公共接口解析方法，兼容非公开的实现类和动态代理。
+                Class<?> type = cap.typeClass();
+                return new FluxApi(cap,
+                    type.getMethod("canExtract"),
+                    type.getMethod("canReceive"),
+                    type.getMethod("extractEnergyL", long.class, boolean.class),
+                    type.getMethod("receiveEnergyL", long.class, boolean.class),
+                    type.getMethod("getEnergyStoredL"));
+            } catch (ReflectiveOperationException | LinkageError | SecurityException ignored) {
+                return null; // 未安装或 API 不兼容，沿用其他能量接口。
             }
-            FLUX_INITIALIZED = true;
         }
     }
-    
+
+    @Nullable
+    private static <C> Object getStorage(BlockCapability<?, C> capability, Level level, BlockEntity be, @Nullable Direction side) {
+        return level.getCapability(capability, be.getBlockPos(), be.getBlockState(), be, capability.contextClass().cast(side));
+    }
+
     public static long extractEnergy(BlockEntity be, @Nullable Direction side, long maxExtract, boolean simulate) {
         if (be == null || be.isRemoved()) return -1;
         Level level = be.getLevel();
@@ -92,25 +107,12 @@ public class EnergyStorageHelper {
         Level level = be.getLevel();
         if (level == null) return false;
 
-        initFluxReflection();
-        if (FLUX_CAPABILITY != null) {
+        if (FLUX != null) {
             try {
-                java.lang.reflect.Method getCapMethod = level.getClass().getMethod(
-                    "getCapability",
-                    net.neoforged.neoforge.capabilities.BlockCapability.class,
-                    BlockPos.class,
-                    net.minecraft.world.level.block.state.BlockState.class,
-                    BlockEntity.class,
-                    Object.class
-                );
-                Object fluxCap = getCapMethod.invoke(level, FLUX_CAPABILITY, be.getBlockPos(), be.getBlockState(), be, side);
-                if (fluxCap != null) {
-                    java.lang.reflect.Method canExtractMethod = fluxCap.getClass().getMethod("canExtract");
-                    if ((Boolean) canExtractMethod.invoke(fluxCap)) {
-                        return true;
-                    }
-                }
-            } catch (Exception ignored) {
+                Object storage = getStorage(FLUX.capability, level, be, side);
+                if (storage != null && (boolean) FLUX.canExtract.invoke(storage)) return true;
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
+                // 回退到标准 FE。
             }
         }
 
@@ -129,28 +131,15 @@ public class EnergyStorageHelper {
         Level level = be.getLevel();
         if (level == null) return false;
 
-        initFluxReflection();
-        if (FLUX_CAPABILITY != null) {
+        if (FLUX != null) {
             try {
-                java.lang.reflect.Method getCapMethod = level.getClass().getMethod(
-                    "getCapability",
-                    net.neoforged.neoforge.capabilities.BlockCapability.class,
-                    BlockPos.class,
-                    net.minecraft.world.level.block.state.BlockState.class,
-                    BlockEntity.class,
-                    Object.class
-                );
-                Object fluxCap = getCapMethod.invoke(level, FLUX_CAPABILITY, be.getBlockPos(), be.getBlockState(), be, side);
-                if (fluxCap != null) {
-                    java.lang.reflect.Method canReceiveMethod = fluxCap.getClass().getMethod("canReceive");
-                    if ((Boolean) canReceiveMethod.invoke(fluxCap)) {
-                        return true;
-                    }
-                }
-            } catch (Exception ignored) {
+                Object storage = getStorage(FLUX.capability, level, be, side);
+                if (storage != null && (boolean) FLUX.canReceive.invoke(storage)) return true;
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
+                // 回退到标准 FE。
             }
         }
-        
+
         IEnergyStorage normalCap = level.getCapability(
             Capabilities.EnergyStorage.BLOCK,
             be.getBlockPos(),
@@ -166,23 +155,12 @@ public class EnergyStorageHelper {
         Level level = be.getLevel();
         if (level == null) return 0;
 
-        initFluxReflection();
-        if (FLUX_CAPABILITY != null) {
+        if (FLUX != null) {
             try {
-                java.lang.reflect.Method getCapMethod = level.getClass().getMethod(
-                    "getCapability",
-                    net.neoforged.neoforge.capabilities.BlockCapability.class,
-                    BlockPos.class,
-                    net.minecraft.world.level.block.state.BlockState.class,
-                    BlockEntity.class,
-                    Object.class
-                );
-                Object fluxCap = getCapMethod.invoke(level, FLUX_CAPABILITY, be.getBlockPos(), be.getBlockState(), be, side);
-                if (fluxCap != null) {
-                    java.lang.reflect.Method getEnergyStoredMethod = fluxCap.getClass().getMethod("getEnergyStoredL");
-                    return (Long) getEnergyStoredMethod.invoke(fluxCap);
-                }
-            } catch (Exception ignored) {
+                Object storage = getStorage(FLUX.capability, level, be, side);
+                if (storage != null) return (long) FLUX.stored.invoke(storage);
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
+                // 回退到标准 FE。
             }
         }
 
@@ -197,60 +175,28 @@ public class EnergyStorageHelper {
     }
 
     private static long tryExtractFluxEnergy(BlockEntity be, Level level, @Nullable Direction side, long maxExtract, boolean simulate) {
-        initFluxReflection();
-        if (FLUX_CAPABILITY == null) return -1;
-        
+        if (FLUX == null) return -1;
         try {
-            java.lang.reflect.Method getCapMethod = level.getClass().getMethod(
-                "getCapability",
-                net.neoforged.neoforge.capabilities.BlockCapability.class,
-                BlockPos.class,
-                net.minecraft.world.level.block.state.BlockState.class,
-                BlockEntity.class,
-                Object.class
-            );
-            
-            Object fluxCap = getCapMethod.invoke(level, FLUX_CAPABILITY, be.getBlockPos(), be.getBlockState(), be, side);
-            
-            if (fluxCap != null) {
-                java.lang.reflect.Method canExtractMethod = fluxCap.getClass().getMethod("canExtract");
-                if ((Boolean) canExtractMethod.invoke(fluxCap)) {
-                    java.lang.reflect.Method extractMethod = fluxCap.getClass().getMethod("extractEnergyL", long.class, boolean.class);
-                    return (Long) extractMethod.invoke(fluxCap, maxExtract, simulate);
-                }
+            Object storage = getStorage(FLUX.capability, level, be, side);
+            if (storage != null && (boolean) FLUX.canExtract.invoke(storage)) {
+                return (long) FLUX.extract.invoke(storage, maxExtract, simulate);
             }
-        } catch (Exception e) {
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+            // 回退到 GT 或标准 FE。
         }
-        
         return -1;
     }
-    
+
     private static long tryInsertFluxEnergy(BlockEntity be, Level level, @Nullable Direction side, long maxInsert, boolean simulate) {
-        initFluxReflection();
-        if (FLUX_CAPABILITY == null) return -1;
-        
+        if (FLUX == null) return -1;
         try {
-            java.lang.reflect.Method getCapMethod = level.getClass().getMethod(
-                "getCapability",
-                net.neoforged.neoforge.capabilities.BlockCapability.class,
-                BlockPos.class,
-                net.minecraft.world.level.block.state.BlockState.class,
-                BlockEntity.class,
-                Object.class
-            );
-            
-            Object fluxCap = getCapMethod.invoke(level, FLUX_CAPABILITY, be.getBlockPos(), be.getBlockState(), be, side);
-            
-            if (fluxCap != null) {
-                java.lang.reflect.Method canReceiveMethod = fluxCap.getClass().getMethod("canReceive");
-                if ((Boolean) canReceiveMethod.invoke(fluxCap)) {
-                    java.lang.reflect.Method receiveMethod = fluxCap.getClass().getMethod("receiveEnergyL", long.class, boolean.class);
-                    return (Long) receiveMethod.invoke(fluxCap, maxInsert, simulate);
-                }
+            Object storage = getStorage(FLUX.capability, level, be, side);
+            if (storage != null && (boolean) FLUX.canReceive.invoke(storage)) {
+                return (long) FLUX.receive.invoke(storage, maxInsert, simulate);
             }
-        } catch (Exception e) {
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+            // 回退到 GT 或标准 FE。
         }
-        
         return -1;
     }
 
@@ -258,20 +204,9 @@ public class EnergyStorageHelper {
         if (!GTEnergyAdapter.isGTAvailable()) return -1;
         
         try {
-            Object gtCap = GTEnergyAdapter.getGTCapability();
-            if (gtCap == null) return -1;
+            if (!(GTEnergyAdapter.getGTCapability() instanceof BlockCapability<?, ?> gtCap)) return -1;
+            Object gtContainer = getStorage(gtCap, level, be, side);
 
-            java.lang.reflect.Method getCapMethod = level.getClass().getMethod(
-                "getCapability",
-                net.neoforged.neoforge.capabilities.BlockCapability.class,
-                BlockPos.class,
-                net.minecraft.world.level.block.state.BlockState.class,
-                BlockEntity.class,
-                Object.class
-            );
-            
-            Object gtContainer = getCapMethod.invoke(level, gtCap, be.getBlockPos(), be.getBlockState(), be, side);
-            
             if (gtContainer != null) {
                 java.lang.reflect.Method outputsEnergyMethod = gtContainer.getClass().getMethod("outputsEnergy", Direction.class);
                 boolean canOutput = (Boolean) outputsEnergyMethod.invoke(gtContainer, side);
@@ -304,20 +239,9 @@ public class EnergyStorageHelper {
         if (!GTEnergyAdapter.isGTAvailable()) return -1;
         
         try {
-            Object gtCap = GTEnergyAdapter.getGTCapability();
-            if (gtCap == null) return -1;
+            if (!(GTEnergyAdapter.getGTCapability() instanceof BlockCapability<?, ?> gtCap)) return -1;
+            Object gtContainer = getStorage(gtCap, level, be, side);
 
-            java.lang.reflect.Method getCapMethod = level.getClass().getMethod(
-                "getCapability",
-                net.neoforged.neoforge.capabilities.BlockCapability.class,
-                BlockPos.class,
-                net.minecraft.world.level.block.state.BlockState.class,
-                BlockEntity.class,
-                Object.class
-            );
-            
-            Object gtContainer = getCapMethod.invoke(level, gtCap, be.getBlockPos(), be.getBlockState(), be, side);
-            
             if (gtContainer != null) {
                 java.lang.reflect.Method inputsEnergyMethod = gtContainer.getClass().getMethod("inputsEnergy", Direction.class);
                 boolean canInput = (Boolean) inputsEnergyMethod.invoke(gtContainer, side);
