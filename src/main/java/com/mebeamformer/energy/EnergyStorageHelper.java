@@ -15,6 +15,9 @@ public class EnergyStorageHelper {
     @Nullable
     private static final FluxApi FLUX = FluxApi.load();
 
+    @Nullable
+    private static final GTApi GT = GTApi.load();
+
     private record FluxApi(BlockCapability<?, ?> capability, Method canExtract, Method canReceive,
                            Method extract, Method receive, Method stored) {
         @Nullable
@@ -33,6 +36,29 @@ public class EnergyStorageHelper {
                     type.getMethod("getEnergyStoredL"));
             } catch (ReflectiveOperationException | LinkageError | SecurityException ignored) {
                 return null; // 未安装或 API 不兼容，沿用其他能量接口。
+            }
+        }
+    }
+
+    private record GTApi(BlockCapability<?, ?> capability, Method outputsEnergy, Method stored, Method changeEnergy,
+                         Method inputsEnergy, Method inputVoltage, Method inputAmperage, Method canInsert, Method accept) {
+        @Nullable
+        static GTApi load() {
+            try {
+                if (!(GTEnergyAdapter.getGTCapability() instanceof BlockCapability<?, ?> cap)) return null;
+
+                Class<?> type = cap.typeClass();
+                return new GTApi(cap,
+                    type.getMethod("outputsEnergy", Direction.class),
+                    type.getMethod("getEnergyStored"),
+                    type.getMethod("changeEnergy", long.class),
+                    type.getMethod("inputsEnergy", Direction.class),
+                    type.getMethod("getInputVoltage"),
+                    type.getMethod("getInputAmperage"),
+                    type.getMethod("getEnergyCanBeInserted"),
+                    type.getMethod("acceptEnergyFromNetwork", Direction.class, long.class, long.class));
+            } catch (ReflectiveOperationException | LinkageError | SecurityException ignored) {
+                return null;
             }
         }
     }
@@ -201,89 +227,44 @@ public class EnergyStorageHelper {
     }
 
     private static long tryExtractGTEnergy(BlockEntity be, Level level, @Nullable Direction side, long maxExtractFE, boolean simulate) {
-        if (!GTEnergyAdapter.isGTAvailable()) return -1;
-        
+        if (GT == null) return -1;
         try {
-            if (!(GTEnergyAdapter.getGTCapability() instanceof BlockCapability<?, ?> gtCap)) return -1;
-            Object gtContainer = getStorage(gtCap, level, be, side);
+            Object container = getStorage(GT.capability, level, be, side);
+            if (container == null || !(boolean) GT.outputsEnergy.invoke(container, side)) return -1;
 
-            if (gtContainer != null) {
-                java.lang.reflect.Method outputsEnergyMethod = gtContainer.getClass().getMethod("outputsEnergy", Direction.class);
-                boolean canOutput = (Boolean) outputsEnergyMethod.invoke(gtContainer, side);
-                
-                if (canOutput) {
-                    java.lang.reflect.Method getEnergyStoredMethod = gtContainer.getClass().getMethod("getEnergyStored");
-                    long storedEU = (Long) getEnergyStoredMethod.invoke(gtContainer);
-                    
-                    if (storedEU > 0) {
-                        long maxExtractEU = GTEnergyAdapter.feToEU(maxExtractFE);
-                        long toExtractEU = Math.min(storedEU, maxExtractEU);
-                        
-                        if (!simulate) {
-                            java.lang.reflect.Method changeEnergyMethod = gtContainer.getClass().getMethod("changeEnergy", long.class);
-                            long extractedEU = -(Long) changeEnergyMethod.invoke(gtContainer, -toExtractEU);
-                            return GTEnergyAdapter.euToFE(extractedEU);
-                        } else {
-                            return GTEnergyAdapter.euToFE(toExtractEU);
-                        }
-                    }
-                }
-            }
-        } catch (Exception e) {
+            long storedEU = (long) GT.stored.invoke(container);
+            if (storedEU <= 0) return -1;
+
+            long toExtractEU = Math.min(storedEU, GTEnergyAdapter.feToEU(maxExtractFE));
+            if (simulate) return GTEnergyAdapter.euToFE(toExtractEU);
+
+            long extractedEU = -(long) GT.changeEnergy.invoke(container, -toExtractEU);
+            return GTEnergyAdapter.euToFE(extractedEU);
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+            return -1;
         }
-        
-        return -1;
     }
-    
-    private static long tryInsertGTEnergy(BlockEntity be, Level level, @Nullable Direction side, long maxInsertFE, boolean simulate) {
-        if (!GTEnergyAdapter.isGTAvailable()) return -1;
-        
-        try {
-            if (!(GTEnergyAdapter.getGTCapability() instanceof BlockCapability<?, ?> gtCap)) return -1;
-            Object gtContainer = getStorage(gtCap, level, be, side);
 
-            if (gtContainer != null) {
-                java.lang.reflect.Method inputsEnergyMethod = gtContainer.getClass().getMethod("inputsEnergy", Direction.class);
-                boolean canInput = (Boolean) inputsEnergyMethod.invoke(gtContainer, side);
-                
-                if (canInput) {
-                    java.lang.reflect.Method getInputVoltageMethod = gtContainer.getClass().getMethod("getInputVoltage");
-                    java.lang.reflect.Method getInputAmperageMethod = gtContainer.getClass().getMethod("getInputAmperage");
-                    java.lang.reflect.Method getEnergyCanBeInsertedMethod = gtContainer.getClass().getMethod("getEnergyCanBeInserted");
-                    
-                    long voltage = (Long) getInputVoltageMethod.invoke(gtContainer);
-                    long amperage = (Long) getInputAmperageMethod.invoke(gtContainer);
-                    long canInsertEU = (Long) getEnergyCanBeInsertedMethod.invoke(gtContainer);
-                    
-                    if (canInsertEU > 0) {
-                        long maxInsertEU = GTEnergyAdapter.feToEU(maxInsertFE);
-                        long toInsertEU = Math.min(canInsertEU, maxInsertEU);
-                        
-                        long maxByVoltageAmperage = voltage * amperage;
-                        toInsertEU = Math.min(toInsertEU, maxByVoltageAmperage);
-                        
-                        if (toInsertEU > 0) {
-                            if (!simulate) {
-                                long actualVoltage = Math.min(voltage, toInsertEU);
-                                long actualAmperage = Math.min(amperage, toInsertEU / Math.max(actualVoltage, 1));
-                                
-                                java.lang.reflect.Method acceptEnergyMethod = gtContainer.getClass().getMethod(
-                                    "acceptEnergyFromNetwork", Direction.class, long.class, long.class
-                                );
-                                long acceptedAmperage = (Long) acceptEnergyMethod.invoke(gtContainer, side, actualVoltage, actualAmperage);
-                                long insertedEU = actualVoltage * acceptedAmperage;
-                                return GTEnergyAdapter.euToFE(insertedEU);
-                            } else {
-                                return GTEnergyAdapter.euToFE(toInsertEU);
-                            }
-                        }
-                    }
-                }
-            }
-        } catch (Exception e) {
+    private static long tryInsertGTEnergy(BlockEntity be, Level level, @Nullable Direction side, long maxInsertFE, boolean simulate) {
+        if (GT == null) return -1;
+        try {
+            Object container = getStorage(GT.capability, level, be, side);
+            if (container == null || !(boolean) GT.inputsEnergy.invoke(container, side)) return -1;
+
+            long voltage = (long) GT.inputVoltage.invoke(container);
+            long amperage = (long) GT.inputAmperage.invoke(container);
+            long canInsertEU = (long) GT.canInsert.invoke(container);
+            long toInsertEU = Math.min(canInsertEU, GTEnergyAdapter.feToEU(maxInsertFE));
+            toInsertEU = Math.min(toInsertEU, voltage * amperage);
+            if (toInsertEU <= 0) return -1;
+            if (simulate) return GTEnergyAdapter.euToFE(toInsertEU);
+
+            long actualVoltage = Math.min(voltage, toInsertEU);
+            long actualAmperage = Math.min(amperage, toInsertEU / Math.max(actualVoltage, 1));
+            long acceptedAmperage = (long) GT.accept.invoke(container, side, actualVoltage, actualAmperage);
+            return GTEnergyAdapter.euToFE(actualVoltage * acceptedAmperage);
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+            return -1;
         }
-        
-        return -1;
     }
 }
-
